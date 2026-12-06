@@ -191,3 +191,129 @@ CAST(event_time AS DATE)` у всех, пустых `values` 0, недопуст
 `ls -lh /mnt/d/bigdata`, `df -h`, `du -sh data/*`; после экспорта стенд
 запущен снова, `docker compose --profile lab3 up -d` поднял `collector` и
 `s3`, `s3-init` завершился с кодом 0.
+
+## ЛР4
+
+Профиль: `ENGINE=trino`, в `COMPOSE_FILE` добавлен `compose.engine-trino.yaml`;
+`docker compose --profile lab4 up -d` поднял `catalog`, `catalog-db`, `engine`,
+`collector`, `s3`. `catalog-bootstrap` создал склад `lake`; `catalog-init` и
+`catalog-bootstrap` завершились с кодом 0. Подключения лежат в
+`conf/trino/lake.properties`, `conf/spark/spark-defaults.conf` и
+`data/duckdb/init.sql` (вне репозитория). Идентификатор таблицы в bucket —
+`01a24724-f9b8-7161-8f34-3ad15bd93655`.
+
+Таблица `lake.clean.events` создана DuckDB в пространстве `clean` по схеме
+события v1, без `measurement_id`; скрытая партиция — `day(event_time)`.
+Загружены 25 суток очищенного слоя 2026-10-21…11-14: 12 903 558 строк.
+Последние полные сутки 2026-11-07 загружены 24 вставками по часу, остальные —
+по суткам. Получилось 48 снимков и 48 файлов данных, 437 016 206 байт;
+партиция 2026-11-07 — 24 файла, 37 847 532 байта, средний файл 1 576 981 байт.
+
+Trino, `EXPLAIN ANALYZE` запроса «число событий по часам и странам»:
+без предиката — 48 splits, 12 903 558 строк, 246,12 МБ, 999 групп; с
+предикатом на 2026-10-23 — 1 split, 958 604 строки, 18,28 МБ, 72 группы.
+Physical input — 158,93 МБ и 9,50 МБ соответственно.
+
+Снимки и откат: снимок до ошибки `7207773274281230683`. Повторная вставка
+суток 2026-10-23 без удаления дала 13 862 162 строки вместо 12 903 558;
+`VERSION AS OF 7207773274281230683` вернул 12 903 558; `rollback_to_snapshot`
+создал снимок `5511190441525892557` и вернул 12 903 558.
+
+Компакция `rewrite_data_files`: до — 48 файлов, 437 016 206 байт, 2026-11-07 —
+24 файла; после — 25 файлов, 423 930 281 байт, 2026-11-07 — один файл
+24 761 607 байт. Переписана только 2026-11-07: по умолчанию
+`min-input-files = 5`, в остальных партициях по одному файлу.
+
+`expire_snapshots(retain_last => 1)`: снимков 50 → 1, объектов таблицы в
+bucket 226 → 128, объём 484 673 025 → 424 411 787 байт.
+
+Эволюция схемы: `ALTER TABLE lake.clean.events ADD COLUMN measurement_id BIGINT`;
+список 25 файлов данных до и после совпал, `count(*) WHERE measurement_id IS NOT
+NULL` = 0. В `CATALOG.md` добавлены строка `lake.clean.events` и раздел
+«Связи сервисов» (DuckDB, Trino и Spark к Lakekeeper и S3).
+
+Дополнительное задание с конкурентными записями не выполнялось.
+
+## ЛР5
+
+Профиль: `BI=superset`, в `COMPOSE_FILE` добавлен `compose.bi-superset.yaml`;
+`docker compose --profile lab5 up -d` поднял `warehouse` (ClickHouse 26.3.32.14)
+и `bi` (Superset 6.1.0). Слои: `stg` — приём, `core` — ядро, `mart` — витрины.
+
+`jobs/stg_load.sql` читает сутки очищенного слоя из S3 функцией `s3`, удаляет
+строки этих суток и вставляет заново; повтор копий не создаёт. `jobs/mart_load.sql`
+повторяет stg → core → mart за сутки. Загружены 25 суток: `stg.events`,
+`core.events`, `mart.fact_events` — по 12 903 558 строк; сумма `events` в
+`mart.events_hourly` — 12 903 558.
+
+Звезда: факт `mart.fact_events` с зернистостью «одно событие»; измерения
+`mart.dim_sensor` (SCD2 по месту установки: `location_id`, координаты,
+`valid_from`/`valid_to`/`is_current`) и `mart.dim_time` (334 часа). Факт:
+`PARTITION BY toYYYYMM(event_time)`, `ORDER BY (event_time, sensor_id, event_key)`.
+Агрегат дашборда — `mart.events_hourly`, SummingMergeTree над фактом, 999 строк.
+
+История места: 49 606 строк `core.sensor_daily`, 2 200 версий `mart.dim_sensor`,
+2 194 текущих. Пример датчика 83801: 2026-10-21…11-07 — `location_id` 73818,
+51.646/15.140; с 2026-11-08 — 94965, 53.928/14.446, `valid_to` пуст. Запрос
+«как выглядели данные на дату» на 2026-10-21 даёт 73818, на 2026-11-14 — 94965.
+
+Дашборд Superset (`http://localhost:8088`, `sensors-dashboard`): линия «События
+по часам и странам», столбцы «События по странам», круговая «Датчики по странам».
+Все три графика отдают данные через API Superset.
+
+Три пути к вопросу «сколько событий по странам за всю историю»: ответы
+совпадают — AT 2 846 145, CZ 1 335 887, PL 8 721 526. Медианы: DuckDB по файлам
+озера 0,103 с (25 файлов, 615,2 КиБ, 70 GET); Trino по `lake.clean.events`
+1,932 с (25 splits, 12 903 558 строк, 13,54 МБ physical); ClickHouse по
+`mart.events_hourly` 0,002 с (999 строк, 9 029 байт).
+
+Повторная загрузка 2026-10-23 не изменила числа. В `CATALOG.md` добавлены
+строки `stg.events`, `core.events`, `core.sensor_daily`, `mart.fact_events`,
+`mart.dim_sensor`, `mart.dim_time`, `mart.events_hourly` и связи Superset,
+`stg_load.sql`, `mart_load.sql` с ClickHouse и S3.
+
+Дополнительное задание с набором, повторённым десять раз, не выполнялось.
+
+## ЛР6
+
+Профиль: `BROKER=redpanda`, в `COMPOSE_FILE` добавлен
+`compose.broker-redpanda.yaml`; профиль ЛР5 остановлен, `--profile lab6 up -d`
+поднял `broker`, `catalog`, `collector`, `s3`. Темы по три партиции:
+`sensors-events` и `sensors-events-replay`; ключ сообщения — `sensor_id`
+(порядок событий одного датчика).
+
+Схема v2 зарегистрирована в реестре под `sensors-events-value` и
+`sensors-events-replay-value`; режим BACKWARD. Несовместимая схема со сменой
+`sensor_id` long → string: проверка дала `is_compatible: false`, регистрация —
+409 TYPE_MISMATCH.
+
+Режим `produce`: в `collector/requirements.txt` добавлен
+`confluent-kafka[avro]==2.16.2`; `Producer` с idempotence и `acks=all`,
+`AvroSerializer` берёт последнюю схему subject’а. Живой опрос: `poll got=4059
+kept=4059 new=4043 dup=16 conflict=16 bad=0`; файлы AT/CZ/PL закрыты и
+скопированы в озеро. В теме `sensors-events` 2 177 + 2 213 + 2 011 = 6 401
+сообщение (включая первый проверочный опрос 2 358).
+
+Режим `replay`: час 2026-11-07 12:00…13:00, 36 файлов, 45 360 событий;
+в `sensors-events-replay` 15 207 + 15 668 + 14 485 = 45 360 сообщений; в
+файлах часа 45 360 строк.
+
+`jobs/sink.py`: группа `sink`, AvroDeserializer, Parquet в
+`s3://lake/raw/topic/dt=…/hour=…/part-*.parquet`; смещение фиксируется после
+записи файла. После первого прохода — 45 360 строк/ключей, 10 файлов, лаг 0.
+После второго повтора — 90 720 строк, 45 360 различных ключей, 20 файлов
+(копии в сыром слое от повторного replay).
+
+Сверка `raw.topic` и `raw.stream` за час: 45 360 и 45 360 ключей,
+`only_topic=0`, `only_stream=0`. Лаг при остановленном потребителе —
+`TOTAL-LAG=45360`; после запуска — 0, `CURRENT-OFFSET` равен `LOG-END-OFFSET`
+по всем трём партициям.
+
+В `CATALOG.md` добавлены темы `sensors-events` и `sensors-events-replay`,
+набор `raw.topic`, префикс `raw/topic/` в соглашения и связи сборщика и sink
+с брокером, реестром и S3.
+
+Дополнительное задание: распределение сообщений по партициям —
+`sensors-events` 2 177 / 2 213 / 2 011, `sensors-events-replay` 30 414 / 31 336 /
+28 970; перекос около 1,1, отдельное исправление не потребовалось. Опыт с
+намеренным перекосом не выполнялся.

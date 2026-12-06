@@ -67,6 +67,14 @@ class Config:
     s3_access_key: str = ""
     s3_secret_key: str = ""
     s3_bucket: str = ""
+    serde: str = "avro"
+    broker_bootstrap: str = ""
+    registry_url: str = ""
+    topic: str = ""
+    replay_topic: str = ""
+    replay_from: str | None = None
+    replay_to: str | None = None
+    replay_speed: float = 1.0
 
 
 class Metrics:
@@ -234,6 +242,39 @@ def load_config(mode: str) -> Config:
             "s3_secret_key": require_env("S3_SECRET_KEY"),
             "s3_bucket": require_env("S3_BUCKET"),
         }
+    serde = os.environ.get("SERDE", "avro").strip().lower() or "avro"
+    broker_bootstrap = os.environ.get("BROKER_BOOTSTRAP", "").strip()
+    registry_url = os.environ.get("REGISTRY_URL", "").strip()
+    topic = os.environ.get("COLLECTOR_TOPIC", "").strip()
+    replay_topic = os.environ.get("COLLECTOR_REPLAY_TOPIC", "").strip()
+    if not replay_topic and topic:
+        replay_topic = f"{topic}-replay"
+    replay_from = os.environ.get("COLLECTOR_REPLAY_FROM", "").strip() or None
+    replay_to = os.environ.get("COLLECTOR_REPLAY_TO", "").strip() or None
+    replay_speed = float(os.environ.get("COLLECTOR_REPLAY_SPEED", "1") or "1")
+    if mode in {"produce", "replay"}:
+        if serde != "avro":
+            log("error", "config", name="SERDE", reason="need avro")
+            raise SystemExit(2)
+        if not broker_bootstrap:
+            log("error", "config", name="BROKER_BOOTSTRAP", reason="empty")
+            raise SystemExit(2)
+        if not registry_url:
+            log("error", "config", name="REGISTRY_URL", reason="empty")
+            raise SystemExit(2)
+        if mode == "produce" and not topic:
+            log("error", "config", name="COLLECTOR_TOPIC", reason="empty")
+            raise SystemExit(2)
+        if mode == "replay":
+            if not replay_from or not replay_to:
+                log("error", "config", name="COLLECTOR_REPLAY_FROM", reason="empty")
+                raise SystemExit(2)
+            if not replay_topic:
+                log("error", "config", name="COLLECTOR_REPLAY_TOPIC", reason="empty")
+                raise SystemExit(2)
+            if replay_speed <= 0:
+                log("error", "config", name="COLLECTOR_REPLAY_SPEED", reason="must be > 0")
+                raise SystemExit(2)
     return Config(
         mode=mode,
         source=source,
@@ -256,6 +297,14 @@ def load_config(mode: str) -> Config:
         once=once,
         lake_prefix=lake_prefix,
         **lake,
+        serde=serde,
+        broker_bootstrap=broker_bootstrap,
+        registry_url=registry_url,
+        topic=topic,
+        replay_topic=replay_topic,
+        replay_from=replay_from,
+        replay_to=replay_to,
+        replay_speed=replay_speed,
     )
 
 
@@ -296,6 +345,11 @@ def parse_time(value: object) -> datetime | None:
         parsed = parsed.astimezone(timezone.utc)
     millis = parsed.microsecond // 1000
     return parsed.replace(microsecond=millis * 1000)
+
+
+def parse_millis(value: object) -> int | None:
+    parsed = parse_time(value)
+    return int(parsed.timestamp() * 1000) if parsed is not None else None
 
 
 def as_int(value: object) -> int | None:
@@ -919,7 +973,74 @@ def prune_seen(seen: dict[str, tuple[datetime, str]], now: datetime, window: int
         del seen[key]
 
 
-def poll_url(cfg: Config, url: str, received_at: datetime, seen, directory: Path, name: str) -> dict[str, int]:
+def avro_record(event: dict[str, object]) -> dict[str, object]:
+    values = as_dict(event.get("values"))
+    return {
+        "event_key": str(event.get("event_key") or ""),
+        "event_time": parse_millis(event.get("event_time")),
+        "received_at": parse_millis(event.get("received_at")),
+        "source": str(event.get("source") or ""),
+        "measurement_id": event.get("measurement_id"),
+        "sensor_id": int(event.get("sensor_id") or 0),
+        "sensor_type": event.get("sensor_type"),
+        "pin": event.get("pin"),
+        "location_id": event.get("location_id"),
+        "latitude": event.get("latitude"),
+        "longitude": event.get("longitude"),
+        "altitude": event.get("altitude"),
+        "country": event.get("country"),
+        "indoor": event.get("indoor"),
+        "values": {str(key): str(value) for key, value in values.items()},
+    }
+
+
+class Publisher:
+    def __init__(self, cfg: Config, topic: str) -> None:
+        from confluent_kafka import Producer
+        from confluent_kafka.schema_registry import SchemaRegistryClient
+        from confluent_kafka.schema_registry.avro import AvroSerializer
+        from confluent_kafka.serialization import MessageField, SerializationContext
+
+        self.topic = topic
+        self.context = SerializationContext(topic, MessageField.VALUE)
+        registry = SchemaRegistryClient({"url": cfg.registry_url})
+        latest = registry.get_latest_version(f"{topic}-value")
+        self.serializer = AvroSerializer(registry, latest.schema.schema_str)
+        self.producer = Producer(
+            {
+                "bootstrap.servers": cfg.broker_bootstrap,
+                "client.id": "collector-produce",
+                "enable.idempotence": True,
+                "acks": "all",
+                "retries": 3,
+                "message.timeout.ms": 10000,
+            }
+        )
+
+    @staticmethod
+    def delivery(error, message) -> None:
+        if error is not None:
+            log("error", "kafka", topic=message.topic(), error=str(error))
+
+    def send(self, event: dict[str, object]) -> None:
+        key = str(event.get("sensor_id") or "").encode("utf-8")
+        value = self.serializer(avro_record(event), self.context)
+        self.producer.produce(
+            self.topic,
+            key=key,
+            value=value,
+            on_delivery=self.delivery,
+        )
+        self.producer.poll(0)
+
+    def flush(self, timeout: float = 2.0) -> None:
+        try:
+            self.producer.flush(timeout)
+        except Exception as exc:
+            log("error", "kafka", error=str(exc))
+
+
+def poll_url(cfg: Config, url: str, received_at: datetime, seen, directory: Path, name: str, publisher: Publisher | None = None) -> dict[str, int]:
     received_text = format_time(received_at)
 
     def read(response) -> tuple[dict[str, int], list[tuple[dict[str, object], str]]]:
@@ -977,10 +1098,17 @@ def poll_url(cfg: Config, url: str, received_at: datetime, seen, directory: Path
         log("error", "write", file=name, error=str(exc))
         raise
     remember(seen, [(str(event["event_key"]), digest) for event, digest in fresh], received_at)
+    if publisher is not None:
+        for event, _digest in fresh:
+            try:
+                publisher.send(event)
+            except Exception as exc:
+                log("error", "produce", key=str(event.get("event_key")), error=str(exc))
+        publisher.flush(1)
     return counts
 
 
-def record_loop(cfg: Config) -> None:
+def record_loop(cfg: Config, publisher: Publisher | None = None) -> None:
     state_path = cfg.raw_dir / "state" / "record.json"
     drop_partials(cfg.out_dir)
     now = datetime.now(timezone.utc)
@@ -1018,7 +1146,7 @@ def record_loop(cfg: Config) -> None:
         for country, url in targets:
             if _stop.is_set():
                 break
-            counts = poll_url(cfg, url, now, seen, directory, f"part-{stamp}-{country}.jsonl.gz")
+            counts = poll_url(cfg, url, now, seen, directory, f"part-{stamp}-{country}.jsonl.gz", publisher)
             for key, value in counts.items():
                 totals[key] += value
         log("info", "poll", **totals)
@@ -1247,6 +1375,60 @@ def backfill(cfg: Config) -> None:
     log("info", "backfill", done=len(done), sensors=len(sensors) * len(days))
 
 
+def replay(cfg: Config) -> None:
+    start = parse_time(cfg.replay_from)
+    end = parse_time(cfg.replay_to)
+    if start is None or end is None or end <= start:
+        log("error", "config", name="COLLECTOR_REPLAY_FROM", reason="bad period")
+        raise SystemExit(2)
+
+    files = [
+        path
+        for path in closed_files(cfg.raw_dir)
+        if (opened := partition_time(path)) is not None and start <= opened < end
+    ]
+    events: list[dict[str, object]] = []
+    for path in files:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            for line in handle:
+                if line.strip():
+                    event = json.loads(line)
+                    if isinstance(event, dict):
+                        events.append(event)
+    if not events:
+        log("error", "replay", reason="no events", from_=cfg.replay_from, to=cfg.replay_to)
+        raise SystemExit(1)
+
+    publisher = Publisher(cfg, cfg.replay_topic)
+    period = (end - start).total_seconds()
+    target = period / cfg.replay_speed
+    delay = max(target / len(events), 0.0)
+    started = time.monotonic()
+    sent = 0
+    for event in events:
+        if _stop.is_set():
+            break
+        try:
+            publisher.send(event)
+        except Exception as exc:
+            log("error", "replay", key=str(event.get("event_key")), error=str(exc))
+        sent += 1
+        if sent % 5000 == 0:
+            log("info", "replay_progress", sent=sent, total=len(events))
+        if delay and not sleep_for(delay):
+            break
+    publisher.flush(10)
+    elapsed = time.monotonic() - started
+    log(
+        "info",
+        "replay",
+        files=len(files),
+        events=sent,
+        seconds=round(elapsed, 3),
+        speed=cfg.replay_speed,
+    )
+
+
 def resolve_mode() -> str:
     if len(sys.argv) > 1:
         return sys.argv[1]
@@ -1259,17 +1441,24 @@ def main() -> None:
     if mode not in KNOWN_MODES:
         log("error", "config", mode=mode, reason="unknown")
         raise SystemExit(2)
-    if mode in {"produce", "replay"}:
-        log("error", "unsupported", mode=mode)
-        raise SystemExit(2)
     cfg = load_config(mode)
     start_metrics(cfg)
+    publisher = None
     try:
         if mode == HISTORY_MODE:
             backfill(cfg)
+        elif mode == "replay":
+            replay(cfg)
         else:
-            record_loop(cfg)
+            if mode == "produce":
+                try:
+                    publisher = Publisher(cfg, cfg.topic)
+                except Exception as exc:
+                    log("error", "produce", error=str(exc))
+            record_loop(cfg, publisher)
     finally:
+        if publisher is not None:
+            publisher.flush(5)
         stop_metrics()
 
 
