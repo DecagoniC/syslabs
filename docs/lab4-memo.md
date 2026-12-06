@@ -2,6 +2,8 @@
 
 Одна страница: что запустить, что показать, какие числа назвать.
 
+Числа ниже — для полного прогона с нуля. На текущем стенде обслуживание уже выполнено: 1 снимок и 25 файлов; пункты 3–5 считаются показанными.
+
 ## Запуск
 
 ```bash
@@ -61,12 +63,12 @@ EXPLAIN ANALYZE SELECT count(country) FROM events;
 
 `count(country)`, а не `count(*)`, чтобы Trino реально читал колонку, а не брал число строк из метаданных. Точные строки и байты в отчёте — для запроса ЛР2 с `date_trunc`.
 
-**3. Снимки и файлы**
+**3. Снимки и файлы — до компакции и expire**
 
 ```sql
-SELECT count(*) FROM "events$snapshots"; -- 1
-SELECT count(*) FROM "events$files";     -- 25
-SELECT snapshot_id FROM "events$snapshots";
+SELECT count(*) FROM "events$snapshots"; -- 48 после загрузки; 50 после отката
+SELECT count(*) FROM "events$files";     -- 48 до компакции
+SELECT snapshot_id FROM "events$snapshots" ORDER BY committed_at DESC LIMIT 1;
 ```
 
 **4. Откат**
@@ -102,6 +104,7 @@ SELECT count(*) FROM "events$files"; -- 25
 CALL lake.system.expire_snapshots(table => 'clean.events',
     older_than => TIMESTAMP '2026-12-05 23:59:59', retain_last => 1);
 SELECT count(*) FROM "events$snapshots"; -- 1
+SELECT count(*) FROM "events$files";     -- 25
 ```
 
 Снимков 50 → 1; объектов 226 → 128; текущие 25 файлов остались: один снимок ссылается на 25 файлов.

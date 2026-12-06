@@ -4,6 +4,8 @@
 
 Краткая памятка на одну страницу: [lab4-memo.md](lab4-memo.md).
 
+Чеклист описывает полный прогон с нуля. На текущем стенде обслуживание уже выполнено: там 1 снимок и 25 файлов, поэтому пункты 3–5 считаются уже показанными. Для повторной демонстрации всей цепочки нужна повторная загрузка или откат к состоянию до `expire_snapshots`.
+
 Профиль ЛР4: если `engine`/`catalog` не запущены, поднять `docker compose --profile lab4 up -d`.
 
 ## Перед защитой
@@ -74,30 +76,30 @@ docker compose exec -T engine trino --catalog lake --schema clean --execute \
 
 ## 3. Снимки и откат
 
-Текущее состояние после обслуживания:
+Состояние **до компакции и устаревания**:
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean \
   --execute 'SELECT count(*) FROM "events$snapshots"' < /dev/null
 ```
 
-Ожидаемо: `1` — после `expire_snapshots`.
+Ожидаемо: `48` после загрузки; после ошибочной вставки и отката — `50`.
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean \
   --execute 'SELECT count(*) FROM "events$files"' < /dev/null
 ```
 
-Ожидаемо: `25`.
+Ожидаемо: `48` — до компакции, которая будет в пункте 4.
 
 Повторить опыт отката на текущем снимке:
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean \
-  --execute 'SELECT snapshot_id FROM "events$snapshots"' < /dev/null
+  --execute 'SELECT snapshot_id FROM "events$snapshots" ORDER BY committed_at DESC LIMIT 1' < /dev/null
 ```
 
-После `expire_snapshots` снимок один, поэтому `ORDER BY ... LIMIT 1` не нужен. Запомнить `<snapshot_id>`, затем:
+Снимков ещё много, поэтому нужен `ORDER BY ... LIMIT 1`. Запомнить `<snapshot_id>`, затем:
 
 ```bash
 docker compose run --rm spark /opt/spark/bin/spark-sql --conf spark.ui.enabled=false \
@@ -159,6 +161,15 @@ docker compose run --rm spark /opt/spark/bin/spark-sql --conf spark.ui.enabled=f
 docker compose exec -T engine trino --catalog lake --schema clean \
   --execute 'SELECT count(*) FROM "events$snapshots"' < /dev/null
 ```
+
+Ожидаемо: `1`.
+
+```bash
+docker compose exec -T engine trino --catalog lake --schema clean \
+  --execute 'SELECT count(*) FROM "events$files"' < /dev/null
+```
+
+Ожидаемо: `25` — текущие файлы не удалены, один снимок ссылается на них.
 
 ## 6. Эволюция схемы
 
