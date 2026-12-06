@@ -2,6 +2,8 @@
 
 Все команды — в WSL, из `~/stand`.
 
+Краткая памятка на одну страницу: [lab4-memo.md](lab4-memo.md).
+
 Профиль ЛР4: если `engine`/`catalog` не запущены, поднять `docker compose --profile lab4 up -d`.
 
 ## Перед защитой
@@ -44,40 +46,31 @@ docker compose exec -T engine trino --catalog lake --schema clean \
 
 ## 2. Trino: предикат сокращает splits и объём
 
-С предикатом на 2026-10-23:
+С предикатом на 2026-10-23 — самый простой вариант:
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean --execute \
-"EXPLAIN ANALYZE SELECT date_trunc('hour', event_time) AS hour, country, count(*) AS events
- FROM events
+"EXPLAIN ANALYZE SELECT count(country) FROM events
  WHERE event_time >= TIMESTAMP '2026-10-23 00:00:00'
-   AND event_time <  TIMESTAMP '2026-10-24 00:00:00'
- GROUP BY 1, 2" < /dev/null | grep -E 'Splits|Input:'
+   AND event_time <  TIMESTAMP '2026-10-24 00:00:00'" < /dev/null | grep -E 'Splits|Input:'
 ```
 
-Ожидаемо:
-
-```text
-Input: 958604 rows (18.28MB), ... Splits: 1
-```
+Ожидаемо: `Splits: 1` — читается один файл партиции 2026-10-23.
 
 Без предиката:
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean --execute \
-"EXPLAIN ANALYZE SELECT date_trunc('hour', event_time) AS hour, country, count(*) AS events
- FROM events GROUP BY 1, 2" < /dev/null | grep -E 'Splits|Input:'
+"EXPLAIN ANALYZE SELECT count(country) FROM events" < /dev/null | grep -E 'Splits|Input:'
 ```
 
-Ожидаемо:
+Ожидаемо: `Splits: 25` на текущем стенде после компакции; до компакции было 48 — читаются все файлы.
 
-```text
-Input: 12903558 rows (246.12MB), ... Splits: 48
-```
+`count(country)`, а не `count(*)`, нужен, чтобы Trino реально прочитал колонку из файлов, а не взял число строк из метаданных. Точные строки и байты для запроса ЛР2 записаны в отчёте; у простого `count(country)` те же `Splits` 1/25 после компакции (1/48 до неё), но байт меньше — читается одна колонка.
 
 Сказать:
 
-> «Предикат по `event_time` отсекает 47 файлов из 48: читается одна партиция 2026-10-23. Строк на входе 958 604 вместо 12,9 млн, байт 18,28 МБ вместо 246,12 МБ».
+> «На текущем стенде после компакции предикат по `event_time` оставляет 1 файл из 25: читается одна партиция 2026-10-23. До компакции было 1 из 48. В отчёте для запроса ЛР2 это 958 604 строки и 18,28 МБ против 12,9 млн строк и 246,12 МБ без предиката».
 
 ## 3. Снимки и откат
 
@@ -85,14 +78,14 @@ Input: 12903558 rows (246.12MB), ... Splits: 48
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean \
-  --execute 'SELECT count(*) AS snapshots FROM "events$snapshots"' < /dev/null
+  --execute 'SELECT count(*) FROM "events$snapshots"' < /dev/null
 ```
 
 Ожидаемо: `1` — после `expire_snapshots`.
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean \
-  --execute 'SELECT count(*) AS files FROM "events$files"' < /dev/null
+  --execute 'SELECT count(*) FROM "events$files"' < /dev/null
 ```
 
 Ожидаемо: `25`.
@@ -101,10 +94,10 @@ docker compose exec -T engine trino --catalog lake --schema clean \
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean \
-  --execute 'SELECT snapshot_id FROM "events$snapshots" ORDER BY committed_at DESC LIMIT 1' < /dev/null
+  --execute 'SELECT snapshot_id FROM "events$snapshots"' < /dev/null
 ```
 
-Запомнить `<snapshot_id>`, затем:
+После `expire_snapshots` снимок один, поэтому `ORDER BY ... LIMIT 1` не нужен. Запомнить `<snapshot_id>`, затем:
 
 ```bash
 docker compose run --rm spark /opt/spark/bin/spark-sql --conf spark.ui.enabled=false \
@@ -138,23 +131,14 @@ docker compose run --rm spark /opt/spark/bin/spark-sql --conf spark.ui.enabled=f
 
 ## 4. Компакция
 
-До компакции было 48 файлов, 2026-11-07 — 24 файла по ~1,58 МБ. После `rewrite_data_files`:
+До компакции было 48 файлов, 2026-11-07 — 24 файла по ~1,58 МБ. После `rewrite_data_files` проще всего посчитать файлы:
 
 ```bash
-docker compose exec -T engine trino --catalog lake --schema clean --execute \
-"SELECT partition.day_event_time_2 AS day, record_count, file_count, total_size
- FROM \"events\$partitions\"
- WHERE partition.day_event_time_2 IN (DATE '2026-11-06', DATE '2026-11-07', DATE '2026-11-08')
- ORDER BY day" < /dev/null
+docker compose exec -T engine trino --catalog lake --schema clean \
+  --execute 'SELECT count(*) FROM "events$files"' < /dev/null
 ```
 
-Ожидаемо:
-
-```text
-2026-11-06  1062791  1  37391158
-2026-11-07  1063844  1  24761607
-2026-11-08    34333  1   1257784
-```
+Ожидаемо: `25` — по одному файлу на каждую из 25 партиций. Разбивка по дням записана в отчёте.
 
 Сказать:
 
@@ -173,7 +157,7 @@ docker compose run --rm spark /opt/spark/bin/spark-sql --conf spark.ui.enabled=f
 
 ```bash
 docker compose exec -T engine trino --catalog lake --schema clean \
-  --execute 'SELECT count(*) AS snapshots FROM "events$snapshots"' < /dev/null
+  --execute 'SELECT count(*) FROM "events$snapshots"' < /dev/null
 ```
 
 ## 6. Эволюция схемы

@@ -2,6 +2,8 @@
 
 Все команды — в WSL, из `~/stand`.
 
+Краткая памятка на одну страницу: [lab5-memo.md](lab5-memo.md).
+
 Профиль ЛР5: если `warehouse`/`bi`/`engine` не запущены, поднять `docker compose --profile lab5 up -d`.
 
 ## Перед защитой

@@ -206,12 +206,24 @@ GROUP BY 1, 2;
       AND event_time <  TIMESTAMP '2026-10-24 00:00:00'
 ```
 
+Самый простой вариант для проверки — посчитать непустые страны:
+
+```sql
+EXPLAIN ANALYZE SELECT count(country) FROM lake.clean.events
+WHERE event_time >= TIMESTAMP '2026-10-23 00:00:00'
+  AND event_time <  TIMESTAMP '2026-10-24 00:00:00';
+```
+
+Без `WHERE` — то же самое без условия. `count(country)` заставляет Trino прочитать колонку `country`, поэтому в плане видно чтение файлов. У простого запроса с предикатом `Splits: 1`; без предиката — 25 после компакции (48 до неё); строки и байты меньше, потому что читается одна колонка. Числа в таблице ниже — для запроса замеров ЛР2.
+
 `EXPLAIN ANALYZE`:
 
 | Вариант | Splits | Строк на входе | Байт на входе | Physical input | Групп на выходе |
 |---|---:|---:|---:|---:|---:|
 | без предиката | 48 | 12 903 558 | 246,12 МБ | 158,93 МБ | 999 |
 | с предикатом на 2026-10-23 | 1 | 958 604 | 18,28 МБ | 9,50 МБ | 72 |
+
+Числа сняты до компакции. После неё в таблице 25 файлов: запрос без предиката даёт `Splits: 25`, с предикатом — по-прежнему 1.
 
 Предикат по `event_time` отсекает 47 файлов из 48: читается только партиция 2026-10-23. Это подтверждает скрытое партиционирование Iceberg по дню.
 
@@ -279,11 +291,8 @@ CALL lake.system.rewrite_data_files(table => 'clean.events');
 Команда:
 
 ```sql
-CALL lake.system.expire_snapshots(
-    table => 'clean.events',
-    older_than => TIMESTAMP '2026-12-05 23:59:59',
-    retain_last => 1
-);
+CALL lake.system.expire_snapshots(table => 'clean.events',
+    older_than => TIMESTAMP '2026-12-05 23:59:59', retain_last => 1);
 ```
 
 Результат:
