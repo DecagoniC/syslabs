@@ -137,7 +137,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://localhost:8088/api/v1/chart/ |
 Ожидаемо: три графика:
 
 - `События по часам и странам` — `echarts_timeseries_line`;
-- `События по странам` — `echarts_bar`;
+- `События по странам` — `echarts_timeseries_bar`;
 - `Датчики по странам` — `pie`.
 
 Сказать:
@@ -165,7 +165,7 @@ docker compose run --rm -T duckdb -init init.sql < /tmp/lake_q.sql
 Lakehouse, Trino:
 
 ```bash
-docker compose exec -T engine trino --catalog lake --schema clean \
+docker compose exec -T engine trino --catalog lake --schema clean --progress \
   --execute "SELECT country, count(*) AS events FROM events GROUP BY country ORDER BY country" < /dev/null
 ```
 
