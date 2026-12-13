@@ -317,3 +317,89 @@ kept=4059 new=4043 dup=16 conflict=16 bad=0`; файлы AT/CZ/PL закрыты
 `sensors-events` 2 177 / 2 213 / 2 011, `sensors-events-replay` 30 414 / 31 336 /
 28 970; перекос около 1,1, отдельное исправление не потребовалось. Опыт с
 намеренным перекосом не выполнялся.
+
+## ЛР7
+
+Профиль: `ORCHESTRATOR=airflow`, в `COMPOSE_FILE` добавлен
+`compose.orchestrator-airflow.yaml`; `COLLECTOR_MODE=record`. Airflow 3.3.2 в
+одном контейнере `standalone`; в образе PySpark 3.5.9, DuckDB 1.5.5 и
+`clickhouse-connect`.
+
+`jobs/aggregate.py` читает `lake.clean.events` за сутки, группирует по часу и
+стране, считает `events`, `COUNT(DISTINCT sensor_id)`, `SUM(P1)` и пишет
+`lake.clean.events_hourly` с партицией по `day` через
+`overwritePartitions()`. План: 10 узлов, два обмена —
+`hashpartitioning(day,hour,country,sensor_id,200)` для частичного distinct и
+`hashpartitioning(day,hour,country,200)` для финального агрегата. Для
+2026-11-10 прочитано 362 426 строк, для 2026-11-07 — 1 063 844; фильтр по
+`event_time` отсекает партиции по дню.
+
+`dags/lab7_daily.py` — DAG с расписанием `30 1 * * *`, `start_date=2026-11-01`,
+`catchup=False`; шаги `day_of → clean → load → aggregate → mart → check`.
+`clean` и `load` выполняет DuckDB в оркестраторе, `aggregate` — Spark,
+`mart` — clickhouse-connect, `check` — проверки свежести, обязательных полей
+и диапазона.
+
+`jobs/mart_hourly_load.sql` читает `lake.clean.events_hourly` через базу
+`lake_ice` над каталогом и заменяет сутки в `mart.events_hourly`.
+`jobs/lab7_mart_setup.sql` один раз добавил `sensors` и `sum_p1` и пересоздал
+MV с нулями, чтобы не сломать загрузку ЛР5.
+
+Ручной прогон за 2026-11-10: 32 строки, 362 426 событий, проверки
+`required=0 range=0 stale=0`. Повторный прогон дал те же 32/362 426, без дублей.
+Backfill: 2026-11-03 — 72/1 068 815, 2026-11-04 — 72/1 066 533,
+2026-11-05 — 72/1 062 025; 2026-11-07 — 72/1 063 844.
+`mart.events_hourly` после ЛР5/ЛР7: 999 строк, 12 903 558 событий; частичные
+сутки 12-12 из неудачного scheduled-запуска после разбора удалены.
+
+DAG включён. Планировщик создал `scheduled__2026-12-13T01:30:00+00:00`; запуск
+упал на проверке свежести: в сырье 12-12 последнее событие 09:03, сутки
+неполные. Это показывает остановку конвейера проверкой; частичные данные
+успели попасть в lakehouse и витрину до `check`.
+
+Дополнительное задание с перекосом соединения не выполнялось.
+
+## ЛР8
+
+Профиль: `STREAM=flink`, в `COMPOSE_FILE` добавлен
+`compose.stream-flink.yaml`; `COLLECTOR_MODE=produce`; `engine` и
+`orchestrator` остановлены.
+
+Задержка `received_at − event_time` по 2026-11-07 (1 067 375 событий):
+медиана 185,2 с, p95 322,0 с, p99 346,2 с. Выбраны окно 1 час и watermark
+10 минут; `scan.watermark.idle-timeout=1 min`.
+
+`jobs/stream.sql`: каталог Iceberg `lake`, источник Kafka
+`sensors-events-replay`, формат `avro-confluent`, watermark 10 минут, окно
+`TUMBLE` 1 час, приёмник `lake.clean.events_rt` с партицией по `day`;
+checkpoint раз в минуту. `TRY_CAST` для P1 обязателен: в `values` есть `nan`,
+обычный `CAST` падал с `NumberFormatException`.
+
+Тема пересоздана повтором часа 2026-11-07 12:00–13:00: 45 360 сообщений.
+Flink job `64e3b11bbb94ca092b89c3902d188a89`, группа `stream-lr8c`, 5
+завершённых checkpoint’ов. Таблица `lake.clean.events_rt` — 6 строк/45 360
+событий: 11:00 AT 323, CZ 143, PL 1 004; 12:00 AT 9 325, CZ 4 550, PL 30 015.
+
+`jobs/mart_rt.sql` создал базу `lake_ice` и представление `mart.events_rt`.
+В Superset датасет `mart.events_rt` (id 4), график «Поток: события по часам»
+(id 4, линия, `SUM(events)` по странам) добавлен в дашборд id 1;
+`refresh_frequency=60`, запрос возвращает 6 строк.
+
+Позднее событие с `event_time` на два окна раньше отправлено в тему; в
+`mart.events_rt` новых строк не появилось — таблица осталась 6 строк/45 360
+событий, окно закрыто watermark.
+
+Сверка с батчем за час 12: поток AT 9 325 / CZ 4 550 / PL 30 015 (43 890),
+батч AT 9 516 / CZ 4 508 / PL 30 368 (44 392); разница 502 события (1,13 %).
+Причины: поток получает только выбранный час сырья, батч — все события суток;
+границы окон, опоздавшие события и повторы. Час 11 потока (1 470) — только
+опоздавшие события выбранного часа, сравнивать с полным часом 11 батча
+(44 414) нельзя.
+
+В `CATALOG.md` добавлены `lake.clean.events_hourly`, `lake.clean.events_rt`,
+`mart.events_rt`, обновлена `mart.events_hourly`, добавлены связи
+оркестратора и Flink.
+
+Дополнительное задание с перезапуском стенда и восстановлением из checkpoint
+выполнено частично: checkpoint’ы создаются и восстановление из `chk-5`
+запускается, таблица остаётся 6 строк/45 360 событий.

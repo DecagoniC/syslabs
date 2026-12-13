@@ -23,7 +23,8 @@ SELECT
     altitude,
     country,
     indoor,
-    values
+    values,
+    measurement_id
 FROM read_parquet(
     's3://lake/clean/events/event_date=' || getvariable('day') || '/*.parquet'
 )

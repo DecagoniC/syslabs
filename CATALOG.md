@@ -164,6 +164,17 @@ D+1, 3 479 событий отброшены из-за полностью нед
 - Свежесть: по загрузке; текущий срез — 2026-10-21…11-14, 12 903 558 строк
 - Рост в 1000 раз: 12,9 млн строк, 25 файлов, 423 930 281 байт; при росте — тысячи файлов, нужны компакция и партиция по часу; узкое место — метаданные и листинг
 
+## lake.clean.events_hourly
+
+- Архитектура и слой: таблица lakehouse Iceberg, слой очищенных данных, агрегат ЛР7
+- Где лежит: `lake.clean.events_hourly`; каталог REST `http://catalog:8181/catalog`, склад `lake`
+- Формат: Iceberg, Parquet; колонки `day`, `hour`, `country`, `events`, `sensors`, `sum_p1`
+- Партиционирование и сортировка: скрытая/явная партиция по `day`; порядок строк не гарантирован
+- Источник: `lake.clean.events`, задание `jobs/aggregate.py` (Spark); один запуск считает сутки и заменяет партицию
+- Потребители: `mart.events_hourly` через `jobs/mart_hourly_load.sql`; сверка с потоком ЛР8
+- Свежесть: по расписанию Airflow; загружены 2026-11-03…05, 07, 10
+- Рост в 1000 раз: 72 строки на полные сутки; растёт числом суток, нужна партиция по дню и компакция
+
 ## stg.events
 
 - Архитектура и слой: таблица ClickHouse, слой приёма
@@ -232,14 +243,36 @@ D+1, 3 479 событий отброшены из-за полностью нед
 
 ## mart.events_hourly
 
-- Архитектура и слой: материализованное представление ClickHouse, витрина
+- Архитектура и слой: таблица ClickHouse, витрина; агрегат дашборда
 - Где лежит: `mart.events_hourly`, база `mart`; представление `mart.events_hourly_mv` над `mart.fact_events`
-- Формат: SummingMergeTree, агрегат `count()` по часу и стране
+- Формат: SummingMergeTree; колонки `hour`, `country`, `events`, `sensors`, `sum_p1`
 - Партиционирование и сортировка: `ORDER BY (hour, country)`
-- Источник: `mart.fact_events`
-- Потребители: дашборд Superset (линия и столбцы)
-- Свежесть: при вставке в факт; 999 строк
-- Рост в 1000 раз: 999 тыс. строк; узкое место — пересчёт представления, нужна инкрементальная агрегация
+- Источник: `mart.fact_events` через MV; суточные агрегаты ЛР7 из `lake.clean.events_hourly` через `jobs/mart_hourly_load.sql`
+- Потребители: дашборд Superset (линия и столбцы), сверка ЛР8
+- Свежесть: при вставке в факт и по расписанию ЛР7; 999 строк, 12 903 558 событий
+- Рост в 1000 раз: около 1 млн строк; узкое место — пересчёт агрегата, нужна инкрементальная загрузка
+
+## lake.clean.events_rt
+
+- Архитектура и слой: таблица lakehouse Iceberg, набор реального времени ЛР8
+- Где лежит: `lake.clean.events_rt`; каталог REST `http://catalog:8181/catalog`, склад `lake`
+- Формат: Iceberg, Parquet; колонки `day`, `hour`, `country`, `events`, `sensors`, `sum_p1`
+- Партиционирование и сортировка: партиция по `day`; окна по времени события
+- Источник: тема `sensors-events-replay`, задание Flink `jobs/stream.sql`; фиксация на checkpoint раз в минуту
+- Потребители: `mart.events_rt` в ClickHouse, панель Superset
+- Свежесть: потоковая, задержка около окна + watermark; текущий опыт — 6 строк/45 360 событий за час 11-07
+- Рост в 1000 раз: число окон и файлов; нужны компакция и устаревание снимков Iceberg
+
+## mart.events_rt
+
+- Архитектура и слой: представление ClickHouse над таблицей lakehouse, витрина реального времени
+- Где лежит: `mart.events_rt`, база `mart`; база `lake_ice` над каталогом Iceberg
+- Формат: ClickHouse VIEW над `lake_ice.clean.events_rt`; поля `day`, `hour`, `country`, `events`, `sensors`, `sum_p1`
+- Партиционирование и сортировка: определяется Iceberg-таблицей; представление только читает
+- Источник: `lake.clean.events_rt`
+- Потребители: график Superset `Поток: события по часам` (id 4) на дашборде `Датчики sensor.community`
+- Свежесть: при каждом checkpoint Flink; панель обновляется раз в минуту
+- Рост в 1000 раз: число окон; нужна фильтрация по времени в панели
 
 ## sensors-events
 
@@ -248,7 +281,7 @@ D+1, 3 479 событий отброшены из-за полностью нед
 - Формат: Avro v2, subject `sensors-events-value`, режим совместимости BACKWARD
 - Партиционирование и сортировка: партиция по хешу ключа `sensor_id`; порядок внутри партиции сохраняется
 - Источник: `collector/src/main.py`, режим `produce`
-- Потребители: `jobs/sink.py`, группа `sink`
+- Потребители: `jobs/sink.py` (группа `sink`), Flink `jobs/stream.sql` (группа `stream-lr8c`)
 - Свежесть: онлайн, сообщения после каждого опроса
 - Рост в 1000 раз: 6 401 сообщение сейчас; при росте — миллионы сообщений и высокая нагрузка на партиции, нужны ключ с равномерным распределением и больше партиций
 
@@ -259,7 +292,7 @@ D+1, 3 479 событий отброшены из-за полностью нед
 - Формат: Avro v2, subject `sensors-events-replay-value`, BACKWARD
 - Партиционирование и сортировка: по хешу `sensor_id`, порядок внутри партиции
 - Источник: `collector/src/main.py`, режим `replay`
-- Потребители: `jobs/sink.py`, группа `sink`
+- Потребители: `jobs/sink.py` (группа `sink`), Flink `jobs/stream.sql` (группа `stream-lr8c`)
 - Свежесть: по запуску повтора; текущий опыт — час 2026-11-07 12:00, 45 360 сообщений
 - Рост в 1000 раз: повтор целых суток даст десятки миллионов сообщений; нужны скорость и отдельная тема на опыт
 
@@ -395,3 +428,67 @@ D+1, 3 479 событий отброшены из-за полностью нед
 - Протокол: API S3
 - Учётные данные: `studentaccess`
 - Где задано: `jobs/sink.py`
+
+### `orchestrator` → Spark
+
+- Клиент → сервис: Airflow → Spark (локальный режим в контейнере)
+- Адрес: `orchestrator`, `spark-submit` из PySpark
+- Протокол: локальный запуск JVM
+- Учётные данные: без входа
+- Где задано: `dags/lab7_daily.py`, `jobs/aggregate.py`
+
+### `orchestrator` → DuckDB
+
+- Клиент → сервис: Airflow → DuckDB (в процессе)
+- Адрес: `orchestrator`, расширения `httpfs`, `iceberg`
+- Протокол: встроенный движок
+- Учётные данные: `S3_ACCESS_KEY` из окружения
+- Где задано: `dags/lab7_daily.py`, `jobs/clean.sql`, `jobs/iceberg_load.sql`
+
+### `orchestrator` → ClickHouse
+
+- Клиент → сервис: Airflow → ClickHouse
+- Адрес: `warehouse:8123`, база `mart`
+- Протокол: clickhouse-connect (HTTP)
+- Учётные данные: `student` / `student`
+- Где задано: `dags/lab7_daily.py`, `jobs/mart_hourly_load.sql`
+
+### `orchestrator` → S3
+
+- Клиент → сервис: Airflow/DuckDB → Garage
+- Адрес: `http://s3:9000`
+- Протокол: API S3
+- Учётные данные: `studentaccess`
+- Где задано: `dags/lab7_daily.py`
+
+### `stream` → Redpanda
+
+- Клиент → сервис: Flink → брокер
+- Адрес: `broker:9092`, тема `sensors-events-replay`
+- Протокол: Kafka
+- Учётные данные: без входа
+- Где задано: `jobs/stream.sql`
+
+### `stream` → registry
+
+- Клиент → сервис: Flink → реестр схем
+- Адрес: `http://registry:8081`
+- Протокол: Avro Confluent
+- Учётные данные: без входа
+- Где задано: `jobs/stream.sql`
+
+### `stream` → S3
+
+- Клиент → сервис: Flink → Garage
+- Адрес: `http://s3:9000`, таблица `lake.clean.events_rt`
+- Протокол: API S3
+- Учётные данные: `studentaccess`
+- Где задано: `jobs/stream.sql`
+
+### `stream` → catalog
+
+- Клиент → сервис: Flink → Lakekeeper
+- Адрес: `http://catalog:8181/catalog`
+- Протокол: REST Iceberg
+- Учётные данные: без входа
+- Где задано: `jobs/stream.sql`
