@@ -1,5 +1,7 @@
 # ЛР7. Чеклист защиты
 
+Чеклист по пунктам приёмки: [lab7-acceptance.md](lab7-acceptance.md).
+
 ## Запуск
 
 **Что делает:** поднимает Airflow, Spark, Trino, ClickHouse, S3 и каталог.

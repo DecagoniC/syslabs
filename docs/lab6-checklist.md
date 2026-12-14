@@ -1,5 +1,7 @@
 # ЛР6. Чеклист защиты
 
+Чеклист по пунктам приёмки: [lab6-acceptance.md](lab6-acceptance.md).
+
 ## Запуск
 
 **Что делает:** останавливает профиль ЛР5 и поднимает `collector`, `s3`, `catalog`, `broker` и `registry`.

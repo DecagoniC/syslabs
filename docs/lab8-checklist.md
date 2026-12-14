@@ -1,5 +1,7 @@
 # ЛР8. Чеклист защиты
 
+Чеклист по пунктам приёмки: [lab8-acceptance.md](lab8-acceptance.md).
+
 ## Запуск
 
 **Что делает:** останавливает lab7 и поднимает broker, registry, Flink, ClickHouse и Superset.
