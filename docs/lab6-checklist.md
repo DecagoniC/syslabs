@@ -32,18 +32,12 @@ curl -s http://localhost:8081/subjects; echo
 ```
 
 ```bash
-python3 - <<'PY'
-import json, urllib.request, urllib.error
-schema = json.load(open('schemas/event.avsc'))
-for f in schema['fields']:
-    if f['name'] == 'sensor_id':
-        f['type'] = 'string'
-body = json.dumps({'schema': json.dumps(schema)}).encode()
-req = urllib.request.Request('http://localhost:8081/compatibility/subjects/sensors-events-value/versions/latest',
-    data=body, headers={'Content-Type': 'application/vnd.schemaregistry.v1+json'}, method='POST')
-print(urllib.request.urlopen(req).read().decode())
-PY
+curl -s -X POST http://localhost:8081/compatibility/subjects/sensors-events-value/versions/latest \
+  -H 'Content-Type: application/vnd.schemaregistry.v1+json' \
+  --data @schemas/event-incompatible.json; echo
 ```
+
+Ожидаемо: `{"is_compatible":false}`. Файл `schemas/event-incompatible.json` — готовая копия схемы, где у `sensor_id` тип заменён с `long` на `string`; в реестре она не регистрируется.
 
 ## 2. Ключ и партиции
 
